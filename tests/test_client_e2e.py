@@ -77,9 +77,13 @@ def mark():
 class Phone:
     """A paired, connected page plus raw multi-touch through the DevTools protocol."""
 
-    def __init__(self, browser, w, h, paired=True):
+    def __init__(self, browser, w, h, paired=True, video=True):
         self.ctx = browser.new_context(viewport={"width": w, "height": h}, device_scale_factor=3,
                                        is_mobile=True, has_touch=True)
+        if not video:        # force the still-image path
+            self.ctx.add_init_script(
+                "try { if (!localStorage.getItem('reach.settings')) "
+                "localStorage.setItem('reach.settings', JSON.stringify({video: 'off'})); } catch (e) {}")
         self.page = self.ctx.new_page()
         self.errors = []
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
@@ -149,7 +153,7 @@ def of(kind, since):
 
 
 def test_pairing_wrong_then_right(browser):
-    ph = Phone(browser, 390, 780, paired=False)
+    ph = Phone(browser, 390, 780, paired=False, video=False)
     assert ph.page.locator("#pair").is_visible()
     ph.shot("pair")
     ph.page.fill("#pairCode", "ZZZZZ-ZZZZZ")
@@ -270,7 +274,8 @@ def test_trackpad_gestures(browser):
 
 
 def test_pinch_zoom_requests_a_sharper_picture(browser):
-    ph = Phone(browser, 390, 780)
+    ph = Phone(browser, 390, 780, video=False)
+    assert ph.js("__reach.S.picture") == "jpeg"
     st = ph.box("#stage")
     cx, cy = st["x"] + st["width"] / 2, st["y"] + st["height"] / 2
     # At 1x zoom the phone asks for no more pixels than it can show.
@@ -450,3 +455,127 @@ def test_leaving_releases_held_keys_and_reconnects(browser):
     time.sleep(0.6)
     rel = of("release_all", m)
     assert rel and "cmd" in rel[-1]["had"]
+
+
+def get(path):
+    with urllib.request.urlopen(BASE + path) as r:
+        return json.loads(r.read())
+
+
+def pixel(ph, nx, ny):
+    """Colour of the canvas at a point given as a fraction of the Mac's screen."""
+    return ph.js("""(() => {
+      const g = __reach.geom(), d = __reach.S.dpr, c = document.querySelector('#screen');
+      const x = Math.round((g.x0 + %f * g.rw) * d), y = Math.round((g.y0 + %f * g.rh) * d);
+      return Array.from(c.getContext('2d').getImageData(x, y, 1, 1).data);
+    })()""" % (nx, ny))
+
+
+def test_hardware_video(browser):
+    ph = Phone(browser, 390, 780)
+    assert ph.js("__reach.S.videoFamilies") == ["h264"]
+    ph.page.wait_for_function("__reach.S.picture === 'video' && __reach.S.frameW === 1440", timeout=8000)
+    assert ph.js("__reach.S.frameH") == 900
+    assert ph.js("__reach.S.frame.constructor.name") == "VideoFrame"
+    assert ph.js("__reach.V.dec.state") == "configured"
+
+    # Frames keep flowing and are acknowledged.
+    ph.page.wait_for_function("__reach.S.fps >= 5", timeout=6000)
+    time.sleep(1.0)
+    sess = get("/debug/events")["sessions"][0]
+    assert sess["mode"] == "video"
+    assert 0 <= sess["vseq"] - sess["vacked"] <= 6, sess
+    assert sess["ack_delay"] < 150 and sess["queue"] <= 2, sess
+
+    # The decoded picture is really on the canvas: white window body, dark blue desktop.
+    r, g, b, _ = pixel(ph, 0.8, 0.3)
+    assert min(r, g, b) > 225, (r, g, b)
+    r, g, b, _ = pixel(ph, 0.02, 0.5)
+    assert b > r + 30 and b < 140, (r, g, b)
+
+    # The Mac's own pointer shape replaces the built-in arrow.
+    ph.page.wait_for_function("__reach.S.cursorImg !== null")
+    pad = ph.box("#padSurface")
+    ph.drag(pad["x"] + 100, pad["y"] + 100, pad["x"] + 180, pad["y"] + 130)
+    settle()
+    # Sample just beside the hot spot, clear of the simulated Mac's own crosshair.
+    r, g, b, _ = ph.js("""(() => {
+      const g = __reach.geom(), S = __reach.S, d = S.dpr, c = document.querySelector('#screen');
+      const x = Math.round((g.x0 + S.ptr.x * g.rw + 5) * d), y = Math.round((g.y0 + S.ptr.y * g.rh + 3) * d);
+      return Array.from(c.getContext('2d').getImageData(x, y, 1, 1).data);
+    })()""")
+    assert b > r + 25, "expected the blue test pointer beside the pointer position, got %s" % ((r, g, b),)
+
+    # Input still lands, and the picture reflects it.
+    m = mark()
+    ph.tap(pad["x"] + 100, pad["y"] + 100)
+    settle()
+    assert [e["n"] for e in of("button", m) if e["down"]] == [1]
+
+    # Zooming magnifies the same stream; it does not restart the encoder.
+    cfg = ph.js("__reach.V.cfg")
+    st = ph.box("#stage")
+    cx, cy = st["x"] + st["width"] / 2, st["y"] + st["height"] / 2
+    ph.two((cx - 30, cy), (cx + 30, cy), (cx - 100, cy), (cx + 100, cy), steps=10)
+    settle(0.6)
+    assert ph.js("__reach.S.view.zoom") > 2
+    assert ph.js("__reach.V.cfg") == cfg and ph.js("__reach.S.frameW") == 1440
+    ph.page.click("#zoomChip")
+    ph.shot("video-mode")
+
+    # Another display: new stream size.
+    ph.page.click('[data-tool="settings"]')
+    assert ph.page.locator("#videoField").is_visible()
+    assert "Hardware video" in ph.page.inner_text("#stats")
+    ph.shot("settings-video")
+    ph.page.click("#setDisplay button:has-text('Display 2')")
+    ph.page.wait_for_function("__reach.S.frameW === 1280 && __reach.S.frameH === 720", timeout=6000)
+    ph.page.click("#setDisplay button:has-text('Main')")
+    ph.page.wait_for_function("__reach.S.frameW === 1440", timeout=6000)
+
+    # Turning smooth video off renegotiates to still images, and back.
+    ph.page.click("#setVideo button:has-text('Still images')")
+    ph.page.wait_for_function("__reach.S.connected && __reach.S.picture === 'jpeg' && __reach.S.frame "
+                              "&& __reach.S.frame.constructor.name === 'ImageBitmap'", timeout=8000)
+    assert get("/debug/events")["sessions"][0]["mode"] == "jpeg"
+    ph.page.click("#setVideo button:has-text('Smooth video')")
+    ph.page.wait_for_function("__reach.S.picture === 'video' && __reach.S.frame "
+                              "&& __reach.S.frame.constructor.name === 'VideoFrame'", timeout=8000)
+    ph.page.click("#sheet-settings [data-close]")
+
+    # If the Mac's encoder dies, the phone carries on with still images.
+    get("/debug/crash-video")
+    ph.page.wait_for_function("__reach.S.picture === 'jpeg' && __reach.S.frame.constructor.name === 'ImageBitmap'",
+                              timeout=8000)
+    assert "still images" in ph.page.inner_text("#toast")
+    assert get("/debug/events")["sessions"][0]["mode"] == "jpeg"
+    assert not ph.errors, ph.errors
+    ph.close()
+
+
+def test_a_broken_stream_recovers_then_gives_up_gracefully(browser):
+    ph = Phone(browser, 390, 780)
+    ph.page.wait_for_function("__reach.S.picture === 'video' && __reach.S.frameW === 1440", timeout=8000)
+
+    # One corrupt frame: the phone resets its decoder, asks for a keyframe, and video continues.
+    kf0 = get("/debug/events")["keyframes"]
+    get("/debug/corrupt-video?n=1")
+    deadline = time.time() + 6
+    while time.time() < deadline and get("/debug/events")["keyframes"] == kf0:
+        time.sleep(0.1)
+    assert get("/debug/events")["keyframes"] > kf0, "the phone never asked for a keyframe"
+    n = ph.js("__reach.S.frames + __reach.S.fps")
+    ph.page.wait_for_function("__reach.V.errors === 0 && __reach.V.dec && __reach.V.dec.state === 'configured'",
+                              timeout=6000)
+    time.sleep(1.2)
+    assert ph.js("__reach.S.picture") == "video"
+    assert ph.js("__reach.S.fps") >= 3, "video should be playing again"
+
+    # A stream that never decodes: after three tries the phone switches to still images.
+    get("/debug/corrupt-video?n=-1")
+    ph.page.wait_for_function("__reach.S.picture === 'jpeg' && __reach.S.frame "
+                              "&& __reach.S.frame.constructor.name === 'ImageBitmap'", timeout=10000)
+    assert "Using still images" in ph.page.inner_text("#toast")
+    assert get("/debug/events")["sessions"][0]["mode"] == "jpeg"
+    get("/debug/corrupt-video?n=0")
+    ph.close()

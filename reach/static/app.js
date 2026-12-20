@@ -20,17 +20,20 @@
     del(k) { try { localStorage.removeItem('reach.' + k); } catch (e) { /* ignore */ } },
   };
 
+  // cap/q/fps: still-image mode. vcap/vfps/vbr: hardware video mode
+  // (longest side in pixels, frames per second, top bitrate in bits per second).
   const QUALITY = {
-    sharp: { cap: 3840, q: 0.72, fps: 30 },
-    balanced: { cap: 2400, q: 0.58, fps: 24 },
-    saver: { cap: 1280, q: 0.4, fps: 12 },
+    sharp: { cap: 3840, q: 0.72, fps: 30, vcap: 3840, vfps: 60, vbr: 16e6 },
+    balanced: { cap: 2400, q: 0.58, fps: 24, vcap: 2560, vfps: 60, vbr: 8e6 },
+    saver: { cap: 1280, q: 0.4, fps: 12, vcap: 1440, vfps: 30, vbr: 2.5e6 },
   };
   const STEPS = [640, 800, 960, 1280, 1600, 1920, 2400, 2880, 3456, 3840];
 
   const S = {
     code: store.get('code', ''),
-    set: Object.assign({ pointer: 1, scroll: 1, reverse: false, quality: 'balanced', mode: 'trackpad' },
+    set: Object.assign({ pointer: 1, scroll: 1, reverse: false, quality: 'balanced', mode: 'trackpad', video: 'auto' },
       store.get('settings', {})),
+    videoFamilies: [], videoOffered: null, picture: 'jpeg', cursorImg: null,
     ws: null, connected: false, denied: null, retry: 0, retryTimer: 0, wantClosed: false,
     displays: [], display: null, info: {},
     frame: null, frameW: 0, frameH: 0, frames: 0, fps: 0, rtt: null,
@@ -74,11 +77,15 @@
     const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
     ws.binaryType = 'arraybuffer';
     S.ws = ws;
-    ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', code: S.code }));
+    ws.onopen = () => ws.send(JSON.stringify({
+      t: 'hello', code: S.code, video: S.set.video === 'off' ? [] : S.videoFamilies,
+    }));
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
         onJson(m);
+      } else if (ev.data.byteLength > 0 && new Uint8Array(ev.data, 0, 1)[0] === 2) {
+        onVideo(ev.data);
       } else {
         onFrame(ev.data);
       }
@@ -86,6 +93,7 @@
     ws.onclose = (ev) => {
       if (S.ws !== ws) return;
       S.ws = null; S.connected = false; S.dragging = false;
+      closeDecoder(); S.picture = 'jpeg';
       switcher.hidden = true;
       if (S.denied === 'code' || ev.code === 4401) {
         S.code = ''; store.del('code');
@@ -118,12 +126,22 @@
         S.display = S.displays.find((d) => d.id === store.get('display', m.display)) ||
           S.displays.find((d) => d.id === m.display) || S.displays[0] || null;
         S.viewKey = null;
+        S.videoOffered = m.video || null;
+        S.picture = S.videoOffered ? 'video' : 'jpeg';
+        V.errors = 0;
         hidePair();
         setLed('on', 'Connected');
         buildDisplayPicker();
         layout();
         requestView(true);
+        if (S.picture === 'video') send({ t: 'stream', mode: 'video' });
         break;
+      case 'vconfig': onVideoConfig(m); break;
+      case 'vstop':
+        closeDecoder(); S.picture = 'jpeg'; S.viewKey = null; requestView(true);
+        toast('Switched to still images. ' + (m.reason || ''), 5000, true);
+        break;
+      case 'cshape': onCursorShape(m); break;
       case 'denied': S.denied = m.reason; break;
       case 'cursor': serverCursor(m.x, m.y, m.on); break;
       case 'clip': $('#clipMac').value = m.s || ''; break;
@@ -173,6 +191,78 @@
       serverCursor(cx, cy, on);
       dirty();
     }).catch(() => { /* a broken frame is skipped */ }).then(() => { send({ t: 'ack', seq }); });
+  }
+
+  // Hardware video: the Mac sends H.264, this phone's own decoder turns it
+  // back into pictures. Browsers only offer the decoder on a secure page.
+  const V = { dec: null, cfg: null, needKey: true, errors: 0 };
+
+  async function probeVideo() {
+    if (!('VideoDecoder' in window) || !('EncodedVideoChunk' in window)) return;
+    try {
+      const r = await VideoDecoder.isConfigSupported({ codec: 'avc1.640028', optimizeForLatency: true });
+      if (r && r.supported) S.videoFamilies.push('h264');
+    } catch (e) { /* no hardware video here */ }
+  }
+
+  function closeDecoder() {
+    if (V.dec) { try { V.dec.close(); } catch (e) { /* already closed */ } }
+    V.dec = null; V.needKey = true;
+  }
+
+  function onVideoConfig(m) {
+    closeDecoder();
+    V.cfg = m;
+    const cfg = { codec: m.codec, optimizeForLatency: true };
+    if (m.width && m.height) { cfg.codedWidth = m.width; cfg.codedHeight = m.height; }
+    if (m.description) cfg.description = Uint8Array.from(atob(m.description), (c) => c.charCodeAt(0));
+    try {
+      V.dec = new VideoDecoder({ output: onVideoFrame, error: onVideoError });
+      V.dec.configure(cfg);
+    } catch (e) { onVideoError(e); }
+  }
+
+  function onVideo(buf) {
+    if (buf.byteLength < 15) return;
+    const dv = new DataView(buf);
+    const key = (dv.getUint8(1) & 1) === 1, seq = dv.getUint32(2, true);
+    if (!V.dec || V.dec.state !== 'configured' || (V.needKey && !key)) { send({ t: 'ack', seq }); return; }
+    V.needKey = false;
+    try {
+      V.dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: seq, data: new Uint8Array(buf, 14) }));
+    } catch (e) { send({ t: 'ack', seq }); onVideoError(e); }
+  }
+
+  function onVideoFrame(frame) {
+    if (S.frame && S.frame.close) S.frame.close();
+    S.frame = frame;
+    S.frameW = frame.displayWidth; S.frameH = frame.displayHeight;
+    S.frames++;
+    V.errors = 0;
+    send({ t: 'ack', seq: frame.timestamp });
+    dirty();
+  }
+
+  function onVideoError() {
+    V.errors++;
+    closeDecoder();
+    if (S.picture !== 'video') return;
+    if (V.errors >= 3 || !V.cfg) {          // this phone cannot play the stream: use still images
+      S.picture = 'jpeg'; S.viewKey = null;
+      send({ t: 'stream', mode: 'jpeg' });
+      requestView(true);
+      toast('Hardware video failed on this phone. Using still images.', 5000, true);
+      return;
+    }
+    onVideoConfig(V.cfg);
+    send({ t: 'kf' });
+  }
+
+  function onCursorShape(m) {
+    if (!m.png) return;
+    const img = new Image();
+    img.onload = () => { S.cursorImg = { img, w: m.w || img.width, h: m.h || img.height, hx: m.hx || 0, hy: m.hy || 0 }; dirty(); };
+    img.src = 'data:image/png;base64,' + m.png;
   }
 
   // The Mac is the source of truth for the pointer, except while this
@@ -249,6 +339,12 @@
       ctx.beginPath(); ctx.arc(0, 0, 15, 0, Math.PI * 2);
       ctx.strokeStyle = '#3ddc6a'; ctx.lineWidth = 2.5; ctx.stroke();
     }
+    if (S.cursorImg) {                       // the Mac's real pointer shape
+      const c = S.cursorImg, k = 1.1;
+      ctx.drawImage(c.img, -c.hx * k, -c.hy * k, c.w * k, c.h * k);
+      ctx.restore();
+      return;
+    }
     ctx.scale(1.15, 1.15);
     ctx.beginPath();
     ctx.moveTo(0, 0); ctx.lineTo(0, 16.5); ctx.lineTo(4.2, 12.8); ctx.lineTo(7.2, 19.6);
@@ -267,6 +363,14 @@
     const d = S.display;
     if (!d || !S.connected) return;
     const q = QUALITY[S.set.quality], g = geom();
+    if (S.picture === 'video') {
+      // Video streams at one fixed size per setting; zooming just magnifies it.
+      const vkey = ['v', d.id, q.vcap, q.vfps, q.vbr].join('|');
+      if (vkey === S.viewKey) return;
+      S.viewKey = vkey;
+      send({ t: 'view', display: d.id, max_dim: q.vcap, fps: q.vfps, vbitrate: q.vbr });
+      return;
+    }
     const limit = Math.min(q.cap, d.px_w || q.cap);
     const need = g.rw * S.dpr;
     let px = STEPS.find((s) => s >= need * 0.98) || STEPS[STEPS.length - 1];
@@ -884,16 +988,22 @@
     for (const b of document.querySelectorAll('#setQuality button')) {
       b.setAttribute('aria-pressed', b.dataset.q === S.set.quality ? 'true' : 'false');
     }
+    const vf = $('#videoField');
+    vf.hidden = !S.videoFamilies.length;
+    for (const b of document.querySelectorAll('#setVideo button')) {
+      b.setAttribute('aria-pressed', b.dataset.v === S.set.video ? 'true' : 'false');
+    }
+    $('#videoNote').hidden = !!S.videoFamilies.length;
     buildDisplayPicker();
     renderStats();
   }
   function renderStats() {
     const el = $('#stats');
     if (!S.connected) { el.textContent = 'Not connected to the Mac'; return; }
-    const parts = ['Connected'];
+    const parts = [S.picture === 'video' ? 'Hardware video' : 'Still images'];
     if (S.rtt != null) parts.push(S.rtt + ' ms delay');
     parts.push(S.fps + ' frames/s');
-    if (S.frameW) parts.push(S.frameW + '\u00d7' + S.frameH + ' picture');
+    if (S.frameW) parts.push(S.frameW + '\u00d7' + S.frameH);
     el.textContent = parts.join(', ');
   }
   function buildDisplayPicker() {
@@ -920,6 +1030,12 @@
     const b = e.target.closest('button');
     if (!b) return;
     S.set.quality = b.dataset.q; saveSettings(); renderSettings(); requestView(true);
+  });
+  $('#setVideo').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b || b.dataset.v === S.set.video) return;
+    S.set.video = b.dataset.v; saveSettings(); renderSettings();
+    disconnect(); S.ws = null; S.retry = 0; connect();      // renegotiate with the Mac
   });
   $('#forget').addEventListener('click', () => {
     S.code = ''; store.del('code');
@@ -949,8 +1065,9 @@
   // ------------------------------------------------------------------- boot
 
   renderMods(); renderTools(); updateZoomChip(); layout();
-  connect();
+  // Find out whether this browser has a hardware video decoder, then connect.
+  Promise.race([probeVideo(), new Promise((r) => setTimeout(r, 1200))]).then(connect, connect);
 
   // Hooks for automated tests; harmless otherwise.
-  window.__reach = { S, G, geom, layout, toNorm };
+  window.__reach = { S, G, V, geom, layout, toNorm };
 })();

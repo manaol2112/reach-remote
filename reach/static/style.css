@@ -237,6 +237,7 @@ textarea::placeholder, input::placeholder { color: #6f737a; }
 .seg button { padding: 8px 11px; border-radius: 8px; background: var(--cap); font-size: 13.5px; color: var(--legend-dim); }
 .seg button[aria-pressed="true"] { color: #06200e; background: var(--led); font-weight: 600; }
 #stats { margin-top: 12px; font-variant-numeric: tabular-nums; }
+#videoNote { margin-top: 10px; }
 
 /* ---------- pairing ---------- */
 

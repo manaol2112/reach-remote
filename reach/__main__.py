@@ -53,11 +53,16 @@ def cmd_serve(args) -> int:
 
     capture, inp = create(args.backend, args.capture)
     code = config.load_code()
-    server = Server(capture, inp, code, debug=(capture.name == "mock"))
+    engine = None
+    if not args.no_video:
+        from . import video
+        engine = video.create(capture.name, capture)
+    server = Server(capture, inp, code, debug=(capture.name == "mock"), video=engine)
 
-    print("Reach %s  backend=%s%s" % (
+    print("Reach %s  backend=%s%s  video=%s" % (
         __version__, capture.name,
-        " capture=%s" % capture.method if hasattr(capture, "method") else ""))
+        " capture=%s" % capture.method if hasattr(capture, "method") else "",
+        "hardware (%s)" % engine.name if engine else "still images only"))
     for h in hosts:
         print("Listening on http://%s:%d" % (h, args.port))
     if sys.stdout.isatty():
@@ -190,8 +195,69 @@ def cmd_doctor(args) -> int:
     else:
         line("skip", "pointer injection", "run `python -m reach doctor --input` (moves the pointer 40pt)")
 
+    # Hardware video engine (macvideo/main.swift -> .build/reach-video).
+    from . import video
+    if not video.NATIVE_BINARY.is_file():
+        line("FAIL", "hardware video engine", "not built: run ./setup.sh (needs the Xcode command "
+             "line tools: xcode-select --install). Reach works without it, with still images only.")
+        ok = False
+    else:
+        import asyncio
+
+        class Collect:
+            def __init__(self):
+                self.cfg, self.frames, self.keys, self.bytes, self.cursor, self.stop = None, 0, 0, 0, None, None
+
+            def on_config(self, c):
+                self.cfg = c
+
+            def on_frame(self, key, pts, data):
+                self.frames += 1
+                self.keys += 1 if key else 0
+                self.bytes += len(data)
+
+            def on_cursor(self, c):
+                self.cursor = c
+
+            def on_stop(self, reason):
+                self.stop = reason
+
+        async def probe():
+            eng, sink = video.NativeVideoEngine(), Collect()
+            d = ds[0]
+            scale = min(1.0, 1920.0 / max(d.px_w, d.px_h))
+            await eng.configure(d.id, int(d.px_w * scale) & ~1, int(d.px_h * scale) & ~1, 60, 8000000)
+            eng.add(sink)
+            await asyncio.sleep(2.0)
+            eng.keyframe()
+            await asyncio.sleep(2.0)
+            await eng.stop()
+            return sink
+
+        print("       Testing the video engine for 4 seconds. Move a window around now:\n"
+              "       a screen that is not changing produces almost no frames, by design.")
+        sys.stdout.flush()
+        try:
+            sink = asyncio.run(probe())
+            if sink.cfg is None or sink.keys == 0:
+                line("FAIL", "hardware video engine", sink.stop or "started but sent no keyframe; "
+                     "run .build/reach-video by hand and read its stderr")
+                ok = False
+            else:
+                line(" ok ", "hardware video engine", "%s %dx%d, %d frames in 4 s (%d keyframes), %d kbps" % (
+                    sink.cfg.get("codec"), sink.cfg.get("width"), sink.cfg.get("height"),
+                    sink.frames, sink.keys, sink.bytes * 8 // 4000))
+                line(" ok " if sink.keys >= 2 else "FAIL", "keyframe on request",
+                     "" if sink.keys >= 2 else "the engine ignored the keyframe command")
+                ok = ok and sink.keys >= 2
+                line(" ok " if sink.cursor else "info", "pointer shape",
+                     "" if sink.cursor else "none received; the phone will draw a plain arrow")
+        except Exception as e:  # noqa: BLE001
+            line("FAIL", "hardware video engine", "%s: %s" % (type(e).__name__, e))
+            ok = False
+
     ts = tailscale_ip()
-    line(" ok " if ts else "info", "Tailscale", ts or "not found (only needed away from home Wi-Fi)")
+    line(" ok " if ts else "info", "Tailscale", ts or "not found (needed for smooth video and for use away from home)")
     print("\nResult: %s" % ("all required checks passed" if ok else "something needs fixing (see FAIL lines)"))
     return 0 if ok else 1
 
@@ -209,7 +275,9 @@ def main(argv=None) -> int:
     s.add_argument("--port", type=int, default=8787)
     s.add_argument("--backend", choices=("auto", "mac", "mock"), default="auto")
     s.add_argument("--capture", choices=("auto", "display", "windowlist", "sck", "cli"),
-                   default="auto", help="macOS capture method")
+                   default="auto", help="macOS capture method for still images")
+    s.add_argument("--no-video", action="store_true",
+                   help="never use the hardware video engine; still images only")
     s.set_defaults(fn=cmd_serve)
 
     d = sub.add_parser("doctor", help="check permissions and capture on this Mac")

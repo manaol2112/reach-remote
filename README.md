@@ -8,9 +8,16 @@ A small helper runs on the Mac. You open a web page on the phone, pair once
 with a code, and the page becomes the remote: the Mac's screen on top, a
 trackpad and a row of Mac keys underneath.
 
-> **Status:** the server and the touch client are tested against a simulated
-> Mac. The two macOS-specific files (screen capture and input) have not run on
-> a real Mac yet. `python -m reach doctor` checks them. See `CLAUDE.md`.
+The picture is real video: the Mac's hardware H.264 encoder at up to 60 frames
+a second, decoded by the phone's hardware decoder, with the bitrate following
+the connection. The pointer is drawn by the phone itself, in the Mac's real
+pointer shapes, so it moves with no delay.
+
+> **Status:** the server, the video pipeline and the touch client are tested
+> against a simulated Mac that produces real H.264. The macOS-specific pieces
+> (the Swift video engine, still-image capture, and input) have not been built
+> or run on a real Mac yet. `python -m reach doctor` checks them. See
+> `CLAUDE.md`.
 
 ## Using it
 
@@ -68,8 +75,23 @@ macOS needs two permissions for the app that runs the helper: **Screen
 Recording** (to see the screen) and **Accessibility** (to move the pointer and
 type). Both are in System Settings > Privacy & Security.
 
+`setup.sh` also compiles the video engine, which needs the Xcode command line
+tools (`xcode-select --install`). Without it Reach still works, using still
+images instead of video.
+
 To reach it from the phone, see "Reaching it from the phone" in `CLAUDE.md`.
 The short version: Tailscale on both devices, then `tailscale serve --bg 8787`.
+Smooth video needs that secure `https://` address, because browsers only offer
+their hardware video decoder on secure pages. On a plain `http://` address
+Reach falls back to still images.
+
+**Picture settings** (Settings in the page)
+
+| Setting | Video | Use it for |
+| --- | --- | --- |
+| Sharp | Full resolution, 60 fps, up to 16 Mbit/s | Home Wi-Fi |
+| Balanced | Up to 2560 px wide, 60 fps, up to 8 Mbit/s | Default |
+| Data saver | Up to 1440 px wide, 30 fps, up to 2.5 Mbit/s | Cellular |
 
 Show the pairing code with `.venv/bin/python -m reach code`. Replace it with
 `.venv/bin/python -m reach new-code`.
@@ -87,8 +109,9 @@ Whoever pairs gets full control of the Mac, so:
 
 ## Limits of this version
 
-- Video is JPEG frames, so it uses more data than a video codec would. The
-  Data saver setting helps on cellular.
+- Smooth video needs the secure address (see above) and a phone browser with a
+  hardware H.264 decoder. Otherwise it uses still images, which look sharp but
+  are choppier and use more data.
 - No audio and no file transfer.
 - It cannot wake a sleeping Mac, and it probably cannot type at the lock
   screen. Keep another way in for those cases.
@@ -102,5 +125,6 @@ pytest -q                                   # protocol + browser tests
 python -m reach serve --backend mock        # simulated Mac on any OS
 ```
 
-Layout: `reach/server.py` (protocol), `reach/backends/` (Mac and simulated
-capture/input), `reach/static/` (the client; no build step).
+Layout: `reach/server.py` (protocol), `reach/video.py` (video engine manager),
+`macvideo/main.swift` (the Mac video engine), `reach/backends/` (Mac and
+simulated capture/input), `reach/static/` (the client; no build step).

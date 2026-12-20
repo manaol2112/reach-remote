@@ -224,3 +224,190 @@ def test_pairing_code_file():
     mode = os.stat(os.path.join(os.environ["REACH_CONFIG_DIR"], "pairing-code")).st_mode & 0o777
     assert mode == 0o600
     assert config.normalize(config.pretty(code).lower()) == code
+
+
+# ----------------------------------------------------------- hardware video
+
+av = pytest.importorskip("av")
+
+from reach import video as videomod  # noqa: E402
+from reach.server import VIDEO_HEADER, MAX_VIDEO_QUEUE, Session  # noqa: E402
+
+
+async def _start_video():
+    capture, inp = create("mock")
+    engine = videomod.create("mock", capture)
+    server = Server(capture, inp, CODE, debug=True, video=engine)
+    runner = web.AppRunner(server.app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    return server, runner, port, engine
+
+
+async def _recv(ws, timeout=6):
+    m = await asyncio.wait_for(ws.receive(), timeout)
+    if m.type == WSMsgType.TEXT:
+        return json.loads(m.data)
+    if m.type == WSMsgType.BINARY:
+        return m.data
+    raise AssertionError("socket closed: %r" % (m,))
+
+
+async def _until(ws, pred, timeout=6):
+    async def go():
+        while True:
+            m = await _recv(ws, timeout)
+            if isinstance(m, bytes) and m[0] == 2:
+                await ws.send_json({"t": "ack", "seq": VIDEO_HEADER.unpack_from(m)[2]})
+            if pred(m):
+                return m
+    return await asyncio.wait_for(go(), timeout)
+
+
+def test_video_mode_end_to_end():
+    async def go():
+        server, runner, port, engine = await _start_video()
+        async with ClientSession() as http:
+            ws = await http.ws_connect("http://127.0.0.1:%d/ws" % port)
+            await ws.send_json({"t": "hello", "code": CODE, "video": ["h264"]})
+            w = await _until(ws, lambda m: isinstance(m, dict) and m.get("t") == "welcome")
+            assert w["video"] == "h264"
+            await ws.send_json({"t": "view", "display": 1, "max_dim": 720, "fps": 60, "vbitrate": 2000000})
+            await ws.send_json({"t": "stream", "mode": "video"})
+
+            cfg = await _until(ws, lambda m: isinstance(m, dict) and m.get("t") == "vconfig")
+            assert cfg["codec"].startswith("avc1.") and cfg["width"] == 720 and cfg["height"] == 450
+            import base64
+            desc = base64.b64decode(cfg["description"])
+            assert desc[0] == 1 and cfg["codec"] == "avc1.%02x%02x%02x" % (desc[1], desc[2], desc[3])
+
+            first = await _until(ws, lambda m: isinstance(m, bytes))
+            typ, flags, seq, pts = VIDEO_HEADER.unpack_from(first)
+            assert typ == 2 and flags & 1 and seq == 1, "the first video frame must be a keyframe"
+            body = first[VIDEO_HEADER.size:]
+            nal_len = int.from_bytes(body[:4], "big")
+            assert 0 < nal_len <= len(body) - 4, "frames are length-prefixed (AVCC), not Annex B"
+
+            delta = await _until(ws, lambda m: isinstance(m, bytes) and not m[1] & 1)
+            assert VIDEO_HEADER.unpack_from(delta)[2] > 1
+
+            # No still images arrive while in video mode.
+            got = [await _recv(ws) for _ in range(8)]
+            assert not any(isinstance(m, bytes) and m[0] == 1 for m in got)
+
+            # A keyframe on request.
+            before = engine.keyframes_requested
+            await ws.send_json({"t": "kf"})
+            await _until(ws, lambda m: isinstance(m, bytes) and m[0] == 2 and m[1] & 1)
+            assert engine.keyframes_requested == before + 1
+
+            # Pointer position is reported separately in video mode.
+            await ws.send_json({"t": "move", "x": 0.1, "y": 0.9})
+            cur = await _until(ws, lambda m: isinstance(m, dict) and m.get("t") == "cursor"
+                               and abs(m["x"] - 0.1) < 0.001)
+            assert abs(cur["y"] - 0.9) < 0.001 and cur["on"] is True
+
+            # A resolution change restarts the stream with a new config and keyframe.
+            await ws.send_json({"t": "view", "display": 1, "max_dim": 480, "fps": 60})
+            cfg2 = await _until(ws, lambda m: isinstance(m, dict) and m.get("t") == "vconfig"
+                                and m["width"] == 480)
+            assert cfg2["height"] == 300
+            await _until(ws, lambda m: isinstance(m, bytes) and m[0] == 2 and m[1] & 1)
+
+            # Back to still images.
+            await ws.send_json({"t": "stream", "mode": "jpeg"})
+            still = await _until(ws, lambda m: isinstance(m, bytes) and m[0] == 1)
+            assert still[FRAME_HEADER.size:FRAME_HEADER.size + 2] == b"\xff\xd8"
+            await asyncio.sleep(0.3)
+            assert engine._thread is None, "the engine should stop when nobody is watching"
+            await ws.close()
+        await runner.cleanup()
+    run(go())
+
+
+def test_video_is_not_offered_to_a_browser_that_cannot_decode_it():
+    async def go():
+        server, runner, port, engine = await _start_video()
+        async with ClientSession() as http:
+            ws = await _connect(http, port)                      # hello without "video"
+            w = await _next_json(ws, "welcome")
+            assert w["video"] is None
+            await ws.send_json({"t": "stream", "mode": "video"})  # ignored
+            f = await _next_frame(ws)
+            assert f[0] == 1
+            assert engine._thread is None
+            await ws.close()
+        await runner.cleanup()
+    run(go())
+
+
+def test_engine_crash_falls_back_to_still_images():
+    async def go():
+        server, runner, port, engine = await _start_video()
+        async with ClientSession() as http:
+            ws = await http.ws_connect("http://127.0.0.1:%d/ws" % port)
+            await ws.send_json({"t": "hello", "code": CODE, "video": ["h264"]})
+            await _until(ws, lambda m: isinstance(m, dict) and m.get("t") == "welcome")
+            await ws.send_json({"t": "view", "display": 1, "max_dim": 480, "fps": 30})
+            await ws.send_json({"t": "stream", "mode": "video"})
+            await _until(ws, lambda m: isinstance(m, bytes) and m[0] == 2)
+            engine.crash()
+            stop = await _until(ws, lambda m: isinstance(m, dict) and m.get("t") == "vstop")
+            assert "crash" in stop["reason"]
+            still = await _until(ws, lambda m: isinstance(m, bytes) and m[0] == 1)
+            assert still[0] == 1
+            await ws.close()
+        await runner.cleanup()
+    run(go())
+
+
+def test_backlog_is_flushed_and_resynced_from_a_keyframe():
+    class FakeEngine:
+        keyframes = 0
+
+        def keyframe(self):
+            self.keyframes += 1
+
+    async def go():
+        sess = Session(None, None)
+        sess.engine = FakeEngine()
+        sess.on_config({"codec": "avc1.640028"})
+        sess.on_frame(False, 0, b"d")                 # delta before any keyframe: dropped
+        assert sess.vq.qsize() == 1
+        sess.on_frame(True, 1, b"k")
+        for i in range(MAX_VIDEO_QUEUE + 5):
+            sess.on_frame(False, 2 + i, b"d")
+        kinds = []
+        while not sess.vq.empty():
+            kinds.append(sess.vq.get_nowait()[0])
+        assert kinds == ["config"], "a backed-up queue keeps the config and drops every frame"
+        assert sess.wait_key and sess.congested and sess.engine.keyframes == 1
+        sess.on_frame(False, 99, b"d")
+        assert sess.vq.empty(), "deltas are dropped until the keyframe arrives"
+        sess.on_frame(True, 100, b"k")
+        assert sess.vq.qsize() == 1 and not sess.wait_key
+    run(go())
+
+
+def test_bitrate_drops_when_the_phone_falls_behind():
+    async def go():
+        server, runner, port, engine = await _start_video()
+        async with ClientSession() as http:
+            ws = await http.ws_connect("http://127.0.0.1:%d/ws" % port)
+            await ws.send_json({"t": "hello", "code": CODE, "video": ["h264"]})
+            await _until(ws, lambda m: isinstance(m, dict) and m.get("t") == "welcome")
+            await ws.send_json({"t": "view", "display": 1, "max_dim": 480, "fps": 30, "vbitrate": 4000000})
+            await ws.send_json({"t": "stream", "mode": "video"})
+            await _until(ws, lambda m: isinstance(m, bytes) and m[0] == 2)
+            sess = next(iter(server.sessions))
+            assert sess.vbitrate == 4000000
+            sess.congested = True
+            t0 = asyncio.get_running_loop().time()
+            while asyncio.get_running_loop().time() - t0 < 2.5 and sess.vbitrate == 4000000:
+                await _until(ws, lambda m: isinstance(m, bytes) and m[0] == 2)
+            assert sess.vbitrate == 2800000 and engine.bitrate_log[-1] == 2800000
+            await ws.close()
+        await runner.cleanup()
+    run(go())

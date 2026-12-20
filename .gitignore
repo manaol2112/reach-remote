@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 reach-doctor-sample.jpg
 .DS_Store
+.build/

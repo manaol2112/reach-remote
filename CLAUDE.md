@@ -1,50 +1,68 @@
 # Reach: notes for Claude Code on the Mac
 
 Reach lets the owner control this MacBook from a foldable iPhone in a browser,
-as a replacement for Chrome Remote Desktop, whose touch controls are hard to
-use. A Python helper on the Mac streams the screen and injects input; a web
-page on the phone is the remote.
+as a replacement for Chrome Remote Desktop. The goal he set: it should feel
+like an extension of the MacBook, with clearly better picture quality and
+smoothness than Chrome Remote Desktop, and touch controls that are easy to use.
+
+A Python helper on the Mac injects input and serves a web page; a native video
+engine captures the screen and encodes it with the Mac's hardware H.264
+encoder; the page on the phone decodes it with the phone's hardware decoder.
 
 The project was written and tested on Linux against a simulated Mac. **Your job
-is the part that could not be done there: install it on this Mac, prove the two
-macOS-only files work, and fix them if they do not.**
+is the part that could not be done there: build and install it on this Mac,
+prove the three macOS-only pieces work, fix them where they do not, and tune
+the video until it is smooth.**
 
 ## What is verified and what is not
 
 | Part | State |
 | --- | --- |
 | `reach/server.py`, protocol, pairing, flow control | Tested (`tests/test_protocol.py`) |
-| `reach/static/*` touch client | Tested in headless Chrome with touch emulation (`tests/test_client_e2e.py`). Not yet tried in iOS Safari. |
-| `reach/backends/mac_capture.py` | **Never run.** Written from API knowledge. |
-| `reach/backends/mac_input.py` | **Never run.** Written from API knowledge. |
+| `reach/video.py` engine manager, bitrate control, fallback | Tested against a simulated engine that produces real H.264 |
+| `reach/static/*` touch client, including video decode | Tested in headless Chrome with touch emulation (`tests/test_client_e2e.py`). Not yet tried in iOS Safari. |
+| `macvideo/main.swift` video engine | **Never compiled, never run.** Expect compile errors. |
+| `reach/backends/mac_capture.py` (still images) | **Never run.** |
+| `reach/backends/mac_input.py` | **Never run.** |
 | `scripts/install-launchagent.sh`, launchd template | **Never run.** |
 
-Treat the two `mac_*` files as a first draft. If a pyobjc call is wrong, fix
-it; keep the `CaptureBackend` / `InputBackend` interfaces in
-`reach/backends/base.py` unchanged so the server and tests keep working.
+Treat the Swift file and the two `mac_*` files as first drafts written from
+API knowledge. Fix what is wrong. Keep these contracts unchanged so the tested
+parts keep working:
+
+- `CaptureBackend` / `InputBackend` in `reach/backends/base.py`
+- the engine's stdout/stdin record format, documented at the top of
+  `macvideo/main.swift` and parsed in `reach/video.py`
 
 ## Setup, in order
 
-1. `./setup.sh` (creates `.venv`, installs `aiohttp` and pyobjc).
+1. `./setup.sh` creates `.venv`, installs `aiohttp` and pyobjc, and compiles
+   the video engine to `.build/reach-video`. It needs the Xcode command line
+   tools (`xcode-select --install`; the owner has to click through that
+   installer). If the Swift file does not compile, fix it and re-run. The
+   compile command is
+   `swiftc -O -swift-version 5 macvideo/main.swift -o .build/reach-video`.
 2. `.venv/bin/python -m reach doctor --prompt`
    - `--prompt` asks macOS to show the Screen Recording and Accessibility
-     prompts. **The owner has to approve these himself** in System Settings > Privacy
-     & Security; tell him exactly which app to tick (it is the app hosting this
-     terminal, for example Terminal, iTerm, or the Claude desktop app). He must
-     restart that app after granting Screen Recording.
+     prompts. **The owner has to approve these himself** in System Settings >
+     Privacy & Security; tell him exactly which app to tick (the app hosting
+     this terminal, for example Terminal, iTerm, or the Claude desktop app). He
+     must restart that app after granting Screen Recording.
    - Re-run doctor until both permissions show `ok`.
    - Open `reach-doctor-sample.jpg` and look at it. Windows visible means
      capture works. Wallpaper and menu bar only means Screen Recording went to
      the wrong app.
-   - Doctor prints frames per second for each capture method. The helper picks
-     the first working one; force another with `serve --capture NAME` if the
-     default is slow.
+   - The "hardware video engine" line should show an `avc1.` codec, the frame
+     size, and a frame count. Move a window while it runs: an unchanging screen
+     produces almost no frames, which is intended. "keyframe on request" must
+     be `ok`, or a phone that connects to an idle screen gets no picture.
 3. `.venv/bin/python -m reach doctor --input` moves the pointer in a 40 pt
    square and round-trips the clipboard. Say so before you run it.
-4. `.venv/bin/python -m reach serve` then open `http://127.0.0.1:8787` in a
-   browser on the Mac. Pair with the code from `python -m reach code`. You
-   should see the desktop inside the page, and clicking in it should click the
-   Mac. Check each item in "Things to verify" below.
+4. `.venv/bin/python -m reach serve` then open `http://127.0.0.1:8787` in
+   Chrome or Safari on the Mac (`127.0.0.1` counts as a secure page, so video
+   mode works there). Pair with the code from `python -m reach code`. Open
+   Settings in the page: the status line should read "Hardware video". Check
+   each item in "Things to verify" below.
 5. Make it reachable from the phone (next section).
 6. Only when everything works by hand: `scripts/install-launchagent.sh` to
    start it at login. Read the permissions note at the top of that script
@@ -55,18 +73,19 @@ it; keep the `CaptureBackend` / `InputBackend` interfaces in
 
 The helper listens on `127.0.0.1:8787` only. Pick one way to expose it:
 
-- **Tailscale Serve (recommended).** Needs Tailscale on the Mac and on the
-  iPhone, signed in to the same account. The owner has to do the sign-in. Then:
+- **Tailscale Serve (use this).** Needs Tailscale on the Mac and on the iPhone,
+  signed in to the same account. The owner has to do the sign-in. Then:
   `tailscale serve --bg 8787` and `tailscale serve status` to get the
   `https://<mac-name>.<tailnet>.ts.net` address. Confirm the syntax with
   `tailscale serve --help`; it has changed between versions. The first run may
-  print a link the owner must open to enable HTTPS for his tailnet. HTTPS matters:
-  the phone's clipboard API only works on a secure page.
+  print a link the owner must open to enable HTTPS for his tailnet.
+  **HTTPS is required for smooth video**: browsers only expose the hardware
+  video decoder (WebCodecs) and the clipboard API on a secure page.
 - **Tailscale without Serve.** `python -m reach serve --tailscale` also
-  listens on the Mac's Tailscale address over plain HTTP (the tunnel itself is
-  encrypted). Everything works except one-tap copy to the phone's clipboard.
+  listens on the Mac's Tailscale address over plain HTTP. It works, but only
+  in still-image mode, which is not what the owner asked for.
 - **Same Wi-Fi quick test.** `python -m reach serve --host 0.0.0.0` then
-  `http://<mac-lan-ip>:8787`. Plain HTTP on the local network: fine for a
+  `http://<mac-lan-ip>:8787`. Plain HTTP, still images only: fine for a
   five-minute test at home, not for regular use.
 
 Never use `tailscale funnel` for this, never port-forward it, and never put it
@@ -76,12 +95,56 @@ When it works, tell the owner: the address to open, the pairing code
 (`python -m reach code`), and to use Share > Add to Home Screen in Safari so it
 opens full screen.
 
+## How the video path works
+
+```
+ScreenCaptureKit -> VideoToolbox H.264 -> stdout -> reach/video.py -> WebSocket
+                                                                        |
+                              canvas <- VideoDecoder (WebCodecs) <- app.js
+```
+
+- `macvideo/main.swift` captures one display at the requested size and frame
+  rate, with the pointer left out, and encodes with low-latency rate control,
+  no frame reordering, and keyframes only on request.
+- It emits an `avcC` description plus length-prefixed (AVCC) frames, which is
+  what Safari's decoder expects. Do not switch to Annex B.
+- `reach/server.py` forwards frames, measures how long each takes to be
+  acknowledged, lowers the bitrate when the phone falls behind, and flushes and
+  restarts from a keyframe if the backlog gets large (`_vcontrol`, `on_frame`).
+- The pointer position travels separately (`_vcursor`), and the engine sends
+  the pointer's image whenever its shape changes, so the phone can draw it
+  with no delay.
+- If the engine is missing, crashes, or the phone cannot decode, everything
+  falls back to JPEG still images automatically.
+
+Presets live at the top of `reach/static/app.js` (`QUALITY`): longest side in
+pixels, frames per second, and top bitrate for Sharp, Balanced and Data saver.
+
 ## Things to verify on the real Mac
 
-Tick these off and report the results plainly, including anything that
-does not work.
+Tick these off and report the results plainly, including anything that does
+not work.
 
-- [ ] Capture shows real windows, at a usable frame rate (15+ fps at 1600 px).
+Video
+- [ ] `macvideo/main.swift` compiles. Fix errors; keep the record format.
+- [ ] Settings in the page shows "Hardware video", and 50 to 60 frames/s while
+      a window is being dragged or a page scrolled.
+- [ ] Text is sharp on Balanced. If it is soft or blocky, raise `vbr` for that
+      preset or the minimum in `Encoder.setBitrate`; report the numbers used.
+- [ ] An idle screen sends close to nothing (watch the engine's stats records
+      or CPU use), and a phone that connects to an idle screen still gets a
+      picture at once.
+- [ ] The pointer changes shape on the phone: text beam over text, hand over
+      links. `NSCursor.currentSystem` is the uncertain call here; if it always
+      returns the arrow, say so.
+- [ ] Switching display in Settings restarts the stream at the new size.
+- [ ] Kill `.build/reach-video` while connected: the phone should say it
+      switched to still images and keep working.
+- [ ] Delay: Settings shows a delay figure. Report it on home Wi-Fi.
+- [ ] The engine exits when the helper exits (it watches for stdin closing).
+      No stray `reach-video` processes after stopping the helper.
+
+Input
 - [ ] The pointer the page draws lines up with where clicks land, on the main
       display and on a second display if there is one (`_point()` in
       `server.py` maps 0..1 to global points using `CGDisplayBounds`).
@@ -101,15 +164,18 @@ does not work.
 - [ ] What happens at the lock screen. Expect input to be blocked; if so, say
       so. Chrome Remote Desktop should stay installed as the fallback.
 
-Then on the iPhone in Safari, with the owner: folded and unfolded layouts, the
-phone keyboard (Keys), the Type sheet with dictation, pinch zoom, and whether
-the page survives the phone locking and unlocking (it should reconnect).
+Then on the iPhone in Safari over the HTTPS address, with the owner: Settings
+shows "Hardware video"; folded and unfolded layouts; the phone keyboard (Keys);
+the Type sheet with dictation; pinch zoom; and whether the page survives the
+phone locking and unlocking (it should reconnect). If Safari shows "Still
+images" on the HTTPS address, the decoder probe in `probeVideo()` (app.js)
+failed: check `VideoDecoder.isConfigSupported` there with Web Inspector.
 
 ## Working on the code
 
 - Tests: `pip install -r requirements-dev.txt`, then `pytest -q`. The e2e file
   needs Chrome or `playwright install chromium`; it is skipped without
-  Playwright.
+  Playwright. The video tests need the `av` package.
 - `python -m reach serve --backend mock` runs the simulated Mac on any OS, with
   `/debug/events` listing every input event the server received.
 - The client has no build step. Edit `reach/static/app.js` and reload.
@@ -119,14 +185,12 @@ the page survives the phone locking and unlocking (it should reconnect).
 - This repository is public. Do not commit anything from this Mac that
   identifies it: host names, tailnet names, screenshots, `reach-doctor-sample.jpg`.
 
-## Known gaps, by design for this first version
+## Known gaps
 
-- Video is JPEG frames over the WebSocket, not H.264. It is simple and looks
-  sharp but uses more data than Chrome Remote Desktop on cellular. If it feels
-  heavy, the next step is VideoToolbox H.264 on the Mac and WebCodecs on the
-  phone (needs the HTTPS address).
-- The pointer is always drawn as an arrow; macOS does not expose the current
-  cursor shape cheaply.
+- No access at the lock screen or login window, and it cannot wake a sleeping
+  Mac. Chrome Remote Desktop stays as the way in for those.
+- No audio, no file transfer.
+- H.264 only. HEVC would look better at the same bitrate; it needs a different
+  codec string and description (`hvcC`) on both ends.
 - Shortcuts assume a US keyboard layout (`reach/keymap.py`). Typed text does
   not: it is sent as Unicode.
-- No audio, no file transfer.

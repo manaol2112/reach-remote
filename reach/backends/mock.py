@@ -57,6 +57,21 @@ class MockCapture(CaptureBackend):
         ]
 
     def grab_jpeg(self, display_id: int, max_dim: int, quality: float) -> Optional[bytes]:
+        from PIL import Image
+        img = self.render(display_id)
+        if img is None:
+            return None
+        w, h = img.size
+        longest = max(w, h)
+        if max_dim and longest > max_dim:
+            f = max_dim / float(longest)
+            img = img.resize((max(1, int(w * f)), max(1, int(h * f))), Image.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=int(max(10, min(95, quality * 100))))
+        return buf.getvalue()
+
+    def render(self, display_id: int):
+        """Draw the fake desktop at full size and return it as a PIL image."""
         from PIL import Image, ImageDraw
         s = self.state
         disp = next((d for d in self.displays() if d.id == display_id), None)
@@ -112,14 +127,7 @@ class MockCapture(CaptureBackend):
         lx, ly = cur[0] - disp.x, cur[1] - disp.y
         d.line([lx - 14, ly, lx + 14, ly], fill=(255, 220, 0), width=1)
         d.line([lx, ly - 14, lx, ly + 14], fill=(255, 220, 0), width=1)
-
-        longest = max(w, h)
-        if max_dim and longest > max_dim:
-            f = max_dim / float(longest)
-            img = img.resize((max(1, int(w * f)), max(1, int(h * f))), Image.BILINEAR)
-        buf = io.BytesIO()
-        img.save(buf, "JPEG", quality=int(max(10, min(95, quality * 100))))
-        return buf.getvalue()
+        return img
 
 
 class MockInput(InputBackend):

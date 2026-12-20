@@ -16,15 +16,24 @@ Protocol (one WebSocket at /ws):
     {"t":"paste","s":"..."}                       set Mac clipboard, then Cmd+V
     {"t":"clip_get"} / {"t":"clip_set","s":"..."}
     {"t":"ping","ts":n}
+    {"t":"stream","mode":"video"|"jpeg"}          switch picture mode (video needs an engine)
+    {"t":"kf"}                                    video only: ask for a keyframe
+
+  The hello may carry "video":["h264"] listing what the browser can decode. In
+  video mode "view" also takes "vbitrate" (max bits per second).
 
   server -> client
-    JSON: welcome, denied, cursor, clip, pong, error
-    binary frame: <u8 type=1><u32 seq><u16 cx><u16 cy><u8 flags> + JPEG
+    JSON: welcome, denied, cursor, clip, pong, error, vconfig, vstop, cshape
+    binary still frame: <u8 type=1><u32 seq><u16 cx><u16 cy><u8 flags> + JPEG
       cx, cy: pointer position, 0..65535 across the display
       flags bit0: pointer is on this display
+    binary video frame: <u8 type=2><u8 flags><u32 seq><u64 pts_us> + AVCC access unit
+      flags bit0: keyframe. Preceded by {"t":"vconfig","codec","description","width","height"}.
 
-Flow control: at most MAX_INFLIGHT frames are un-acked, so a slow link lowers
-the frame rate instead of building latency.
+Flow control, still images: at most MAX_INFLIGHT frames are un-acked, so a slow
+link lowers the frame rate instead of building latency.
+Flow control, video: acks measure delay; the bitrate drops when the phone falls
+behind, and a badly backed-up queue is flushed and restarted from a keyframe.
 """
 from __future__ import annotations
 
@@ -55,6 +64,9 @@ IDLE_INTERVAL = 0.25          # seconds between captures when nothing changes
 ACTIVE_WINDOW = 1.5           # stay at full rate this long after input/change
 MAX_TEXT = 20000
 FRAME_HEADER = struct.Struct("<BIHHB")
+VIDEO_HEADER = struct.Struct("<BBIQ")
+MAX_VIDEO_QUEUE = 45          # frames waiting to be sent before we flush and resync
+MIN_VIDEO_BITRATE = 400000
 CLOSE_DENIED = 4401
 CLOSE_LOCKED = 4429
 
@@ -111,13 +123,64 @@ class Session:
         self.force = True
         self.last_input = 0.0
         self.last_ack = time.monotonic()
+        self.jpeg_task = None
+        # video mode
+        self.mode = "jpeg"
+        self.can_video = False
+        self.vq: asyncio.Queue = asyncio.Queue()
+        self.vtasks = []
+        self.vseq = 0
+        self.vacked = 0
+        self.vsent = {}               # seq -> send time, for delay measurement
+        self.wait_key = True
+        self.congested = False
+        self.ack_delay = 0.0          # smoothed, milliseconds
+        self.vbitrate_max = 8000000
+        self.vbitrate = 8000000
+        self.vfps = 60
+        self.last_kf = 0.0
+        self.engine = None
+
+    # ---- video sink (called by the engine on the event loop) ---------------
+
+    def on_config(self, cfg: dict) -> None:
+        self.wait_key = True
+        self.vq.put_nowait(("config", cfg))
+
+    def on_frame(self, key: bool, pts: int, data: bytes) -> None:
+        if self.wait_key and not key:
+            return
+        if self.vq.qsize() > MAX_VIDEO_QUEUE:
+            # The phone is too far behind to catch up frame by frame: drop the
+            # backlog and restart from a fresh keyframe.
+            keep = []
+            while not self.vq.empty():
+                item = self.vq.get_nowait()
+                if item[0] != "frame":
+                    keep.append(item)
+            for item in keep:
+                self.vq.put_nowait(item)
+            self.wait_key = True
+            self.congested = True
+            if self.engine is not None:
+                self.engine.keyframe()
+            return
+        self.wait_key = False
+        self.vq.put_nowait(("frame", key, pts, data))
+
+    def on_cursor(self, c: dict) -> None:
+        self.vq.put_nowait(("cursor", c))
+
+    def on_stop(self, reason: str) -> None:
+        self.vq.put_nowait(("stop", reason))
 
 
 class Server:
     def __init__(self, capture: CaptureBackend, inp: InputBackend, code: str,
-                 debug: bool = False) -> None:
+                 debug: bool = False, video=None) -> None:
         self.capture = capture
         self.inp = inp
+        self.video = video            # a reach.video.VideoEngine, or None
         self.code = config.normalize(code)
         self.debug = debug
         self.sessions = set()
@@ -136,6 +199,8 @@ class Server:
         app.router.add_get("/healthz", self.health)
         if self.debug:
             app.router.add_get("/debug/events", self.debug_events)
+            app.router.add_get("/debug/crash-video", self.debug_crash_video)
+            app.router.add_get("/debug/corrupt-video", self.debug_corrupt_video)
         app.router.add_get("/{name}", self.static_file)
         app.on_shutdown.append(self._shutdown)
         return app
@@ -143,6 +208,8 @@ class Server:
     async def _shutdown(self, app) -> None:
         for s in list(self.sessions):
             await s.ws.close()
+        if self.video is not None:
+            await self.video.stop()
         self.awake.stop()
         self.input_pool.shutdown(wait=False)
         self.capture_pool.shutdown(wait=False)
@@ -183,7 +250,25 @@ class Server:
         return web.json_response({"events": evs, "typed": state.typed,
                                   "clipboard": state.clipboard,
                                   "scroll_y": state.scroll_y,
-                                  "cursor": list(state.cursor)})
+                                  "cursor": list(state.cursor),
+                                  "sessions": [{"mode": x.mode, "vseq": x.vseq, "vacked": x.vacked,
+                                                "ack_delay": x.ack_delay, "vbitrate": x.vbitrate,
+                                                "queue": x.vq.qsize()} for x in self.sessions],
+                                  "video": getattr(self.video, "params", None),
+                                  "keyframes": getattr(self.video, "keyframes_requested", 0)})
+
+    async def debug_corrupt_video(self, request: web.Request) -> web.Response:
+        if not hasattr(self.video, "corrupt"):
+            raise web.HTTPNotFound()
+        self.video.corrupt = int(_num(request.query.get("n"), 0, -1, 1000))
+        return web.json_response({"ok": True})
+
+    async def debug_crash_video(self, request: web.Request) -> web.Response:
+        crash = getattr(self.video, "crash", None)
+        if crash is None:
+            raise web.HTTPNotFound()
+        crash()
+        return web.json_response({"ok": True})
 
     # ---- auth -------------------------------------------------------------
 
@@ -231,6 +316,9 @@ class Server:
             await ws.close()
             return ws
         sess = Session(ws, displays[0])
+        offered = hello.get("video")
+        sess.can_video = (self.video is not None and isinstance(offered, list)
+                          and self.video.family in offered)
         self.sessions.add(sess)
         self.awake.start()
         log.info("client connected from %s (%d active)", request.remote, len(self.sessions))
@@ -240,9 +328,10 @@ class Server:
             "method": getattr(self.capture, "method", None),
             "display": sess.display.id,
             "displays": [d.public() for d in displays],
+            "video": self.video.family if sess.can_video else None,
         })
 
-        stream = asyncio.ensure_future(self._stream(sess))
+        sess.jpeg_task = asyncio.ensure_future(self._stream(sess))
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -257,7 +346,9 @@ class Server:
                     except Exception:  # noqa: BLE001
                         log.exception("error handling %r", m.get("t"))
         finally:
-            stream.cancel()
+            if sess.jpeg_task is not None:
+                sess.jpeg_task.cancel()
+            await self._leave_video(sess)
             self.sessions.discard(sess)
             self._input(self.inp.release_all)
             if not self.sessions:
@@ -287,9 +378,31 @@ class Server:
         inp = self.inp
 
         if t == "ack":
+            now = time.monotonic()
+            sess.last_ack = now
+            if sess.mode == "video":
+                seq = int(_num(m.get("seq"), 0, 0, 0xFFFFFFFF))
+                sent = sess.vsent.pop(seq, None)
+                if sent is not None:
+                    ms = (now - sent) * 1000.0
+                    sess.ack_delay = ms if not sess.ack_delay else sess.ack_delay * 0.8 + ms * 0.2
+                    sess.vacked = seq
+                if len(sess.vsent) > 600:
+                    for k in sorted(sess.vsent)[:300]:
+                        sess.vsent.pop(k, None)
+                return
             sess.inflight = max(0, sess.inflight - 1)
-            sess.last_ack = time.monotonic()
             sess.ack.set()
+            return
+        if t == "stream":
+            await self._set_mode(sess, "video" if m.get("mode") == "video" else "jpeg")
+            return
+        if t == "kf":
+            now = time.monotonic()
+            if sess.mode == "video" and now - sess.last_kf > 0.3:
+                sess.last_kf = now
+                sess.wait_key = True
+                self.video.keyframe()
             return
         if t == "ping":
             await sess.ws.send_json({"t": "pong", "ts": m.get("ts")})
@@ -302,8 +415,14 @@ class Server:
             sess.max_dim = int(_num(m.get("max_dim"), sess.max_dim, 320, 6016))
             sess.quality = _num(m.get("quality"), sess.quality, 0.2, 0.95)
             sess.fps = _num(m.get("fps"), sess.fps, 2, 60)
+            sess.vfps = int(_num(m.get("fps"), sess.vfps, 5, 120))
+            if m.get("vbitrate") is not None:
+                sess.vbitrate_max = int(_num(m.get("vbitrate"), sess.vbitrate_max, MIN_VIDEO_BITRATE, 60e6))
+                sess.vbitrate = min(sess.vbitrate, sess.vbitrate_max)
             sess.force = True
             sess.wake.set()
+            if sess.mode == "video":
+                await self._configure_video(sess)
             return
         if t == "clip_get":
             loop = asyncio.get_running_loop()
@@ -357,6 +476,143 @@ class Server:
             s = m.get("s")
             if isinstance(s, str):
                 self._input(inp.clipboard_set, s[:MAX_TEXT * 10])
+
+    # ---- video mode -------------------------------------------------------
+
+    async def _set_mode(self, sess: Session, mode: str) -> None:
+        if mode == "video" and not sess.can_video:
+            mode = "jpeg"
+        if mode == sess.mode:
+            return
+        if mode == "video":
+            if sess.jpeg_task is not None:
+                sess.jpeg_task.cancel()
+                sess.jpeg_task = None
+            sess.mode = "video"
+            sess.vq = asyncio.Queue()
+            sess.vsent = {}
+            sess.wait_key = True
+            sess.congested = False
+            sess.ack_delay = 0.0
+            sess.vbitrate = sess.vbitrate_max
+            sess.engine = self.video
+            try:
+                await self._configure_video(sess)
+            except Exception as e:  # noqa: BLE001
+                log.error("could not start the video engine: %s", e)
+                sess.mode = "jpeg"
+                sess.engine = None
+                sess.jpeg_task = asyncio.ensure_future(self._stream(sess))
+                await sess.ws.send_json({"t": "vstop", "reason": "The Mac's video encoder could not start."})
+                return
+            self.video.add(sess)
+            sess.vtasks = [asyncio.ensure_future(self._vsend(sess)),
+                           asyncio.ensure_future(self._vcontrol(sess)),
+                           asyncio.ensure_future(self._vcursor(sess))]
+            log.info("client switched to hardware video")
+        else:
+            await self._leave_video(sess)
+            sess.mode = "jpeg"
+            sess.inflight = 0
+            sess.force = True
+            if not sess.ws.closed:
+                sess.jpeg_task = asyncio.ensure_future(self._stream(sess))
+
+    async def _leave_video(self, sess: Session) -> None:
+        if sess.engine is None:
+            return
+        self.video.remove(sess)
+        sess.engine = None
+        me = asyncio.current_task()
+        for t in sess.vtasks:
+            if t is not me:
+                t.cancel()
+        sess.vtasks = []
+        if not self.video.sinks:
+            await self.video.stop()
+
+    async def _configure_video(self, sess: Session) -> None:
+        d = sess.display
+        longest_px = max(d.px_w, d.px_h) or sess.max_dim
+        scale = min(1.0, sess.max_dim / float(longest_px))
+        w = max(320, int(round(d.px_w * scale))) & ~1
+        h = max(200, int(round(d.px_h * scale))) & ~1
+        await self.video.configure(d.id, w, h, sess.vfps, sess.vbitrate)
+
+    async def _vsend(self, sess: Session) -> None:
+        ws = sess.ws
+        try:
+            while not ws.closed:
+                item = await sess.vq.get()
+                kind = item[0]
+                if kind == "frame":
+                    _, key, pts, data = item
+                    sess.vseq = (sess.vseq + 1) & 0xFFFFFFFF
+                    sess.vsent[sess.vseq] = time.monotonic()
+                    await ws.send_bytes(VIDEO_HEADER.pack(2, 1 if key else 0, sess.vseq,
+                                                          pts & 0xFFFFFFFFFFFFFFFF) + data)
+                elif kind == "config":
+                    cfg = item[1]
+                    await ws.send_json({"t": "vconfig", "codec": cfg.get("codec"),
+                                        "description": cfg.get("description"),
+                                        "width": cfg.get("width"), "height": cfg.get("height")})
+                elif kind == "cursor":
+                    c = dict(item[1])
+                    c["t"] = "cshape"
+                    await ws.send_json(c)
+                elif kind == "stop":
+                    await ws.send_json({"t": "vstop", "reason": item[1]})
+                    asyncio.ensure_future(self._set_mode(sess, "jpeg"))
+                    return
+        except asyncio.CancelledError:
+            pass
+        except (ConnectionError, RuntimeError) as e:
+            log.info("video stream ended: %s", e)
+
+    async def _vcontrol(self, sess: Session) -> None:
+        """Once a second, fit the bitrate to what the link is actually carrying."""
+        calm = 0
+        try:
+            while True:
+                await asyncio.sleep(1.0)
+                backlog = sess.vq.qsize()
+                unacked = (sess.vseq - sess.vacked) & 0xFFFFFFFF
+                target = sess.vbitrate
+                if sess.congested or backlog > 8 or sess.ack_delay > 180 or unacked > 20:
+                    target = max(MIN_VIDEO_BITRATE, int(sess.vbitrate * 0.7))
+                    calm = 0
+                    sess.congested = False
+                elif backlog <= 1 and sess.ack_delay < 70:
+                    calm += 1
+                    if calm >= 3:
+                        target = min(sess.vbitrate_max, int(sess.vbitrate * 1.15) + 1)
+                else:
+                    calm = 0
+                target = min(target, sess.vbitrate_max)
+                if abs(target - sess.vbitrate) > sess.vbitrate * 0.04:
+                    sess.vbitrate = target
+                    self.video.set_bitrate(target)
+        except asyncio.CancelledError:
+            pass
+
+    async def _vcursor(self, sess: Session) -> None:
+        """Video frames carry no pointer position, so report it separately."""
+        last = None
+        try:
+            while not sess.ws.closed:
+                d = sess.display
+                cx, cy = self.inp.cursor()
+                nx, ny = (cx - d.x) / d.w, (cy - d.y) / d.h
+                on = 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0
+                cur = (round(min(max(nx, 0.0), 1.0), 5), round(min(max(ny, 0.0), 1.0), 5), on)
+                if cur != last:
+                    last = cur
+                    await sess.ws.send_json({"t": "cursor", "x": cur[0], "y": cur[1], "on": on})
+                await asyncio.sleep(1 / 30.0)
+        except asyncio.CancelledError:
+            pass
+        except (ConnectionError, RuntimeError):
+            pass
 
     # ---- frames -----------------------------------------------------------
 
