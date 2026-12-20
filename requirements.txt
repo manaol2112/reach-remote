@@ -1,0 +1,3 @@
+aiohttp>=3.9
+pyobjc-framework-Quartz>=10; sys_platform == "darwin"
+pyobjc-framework-ScreenCaptureKit>=10; sys_platform == "darwin"

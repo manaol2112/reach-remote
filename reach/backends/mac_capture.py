@@ -202,8 +202,9 @@ class MacCapture(CaptureBackend):
             if dest is None:
                 return None
             props = {Quartz.kCGImageDestinationLossyCompressionQuality: float(quality)}
-            if max_dim:
-                props[Quartz.kCGImageDestinationImageMaxPixelSize] = int(max_dim)
+            max_key = getattr(Quartz, "kCGImageDestinationImageMaxPixelSize", None)
+            if max_dim and max_key is not None:
+                props[max_key] = int(max_dim)
             Quartz.CGImageDestinationAddImage(dest, img, props)
             if not Quartz.CGImageDestinationFinalize(dest):
                 return None

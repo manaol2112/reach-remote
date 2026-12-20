@@ -152,6 +152,8 @@ class Server:
     @staticmethod
     def _file(path: Path) -> web.StreamResponse:
         resp = web.FileResponse(path)
+        if path.suffix == ".webmanifest":
+            resp.content_type = "application/manifest+json"
         resp.headers["Cache-Control"] = "no-cache"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
@@ -202,10 +204,16 @@ class Server:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=256 * 1024)
         await ws.prepare(request)
 
-        if self._locked():
-            await ws.send_json({"t": "denied", "reason": "locked"})
-            await ws.close(code=CLOSE_LOCKED)
+        async def refuse(reason: str, code: int) -> web.WebSocketResponse:
+            try:
+                await ws.send_json({"t": "denied", "reason": reason})
+            except (ConnectionError, RuntimeError):
+                pass
+            await ws.close(code=code)
             return ws
+
+        if self._locked():
+            return await refuse("locked", CLOSE_LOCKED)
         try:
             first = await ws.receive(timeout=10)
             hello = json.loads(first.data) if first.type == WSMsgType.TEXT else {}
@@ -214,9 +222,7 @@ class Server:
         if not isinstance(hello, dict) or hello.get("t") != "hello" \
                 or not self._check_code(hello.get("code")):
             log.warning("pairing refused from %s", request.remote)
-            await ws.send_json({"t": "denied", "reason": "code"})
-            await ws.close(code=CLOSE_DENIED)
-            return ws
+            return await refuse("code", CLOSE_DENIED)
 
         loop = asyncio.get_running_loop()
         displays = await loop.run_in_executor(self.capture_pool, self.capture.displays)

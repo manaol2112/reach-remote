@@ -1,0 +1,4 @@
+-r requirements.txt
+pillow>=10
+pytest>=8
+playwright>=1.40

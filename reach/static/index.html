@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Reach</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-visual">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Reach">
+<meta name="theme-color" content="#0c0d0f">
+<meta name="referrer" content="no-referrer">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" type="image/png" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div id="app" data-layout="overlay">
+
+  <div id="stage" aria-label="Mac screen">
+    <canvas id="screen"></canvas>
+    <button id="led" class="led" type="button" aria-label="Connection status"><i></i><span id="ledText">Connecting</span></button>
+    <button id="zoomChip" type="button" hidden>1.0× <span>Fit</span></button>
+    <div id="toast" role="status" hidden></div>
+    <div id="switcher" hidden>
+      <button type="button" data-sw="prev">Previous</button>
+      <button type="button" data-sw="next">Next app</button>
+      <button type="button" data-sw="open" class="primary">Open</button>
+    </div>
+  </div>
+
+  <div id="pad" aria-label="Trackpad">
+    <div id="padSurface">
+      <p id="padHint">Drag to move the pointer<br>Tap to click, two fingers to scroll<br>Hold, then drag, to move things</p>
+    </div>
+    <div id="strip" aria-label="Scroll strip"><i></i></div>
+  </div>
+
+  <div id="bar">
+    <div id="tools">
+      <button type="button" data-tool="mode" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path id="modeIcon" d="M6 3.5v15l4-3.6 2.6 5.6 2.3-1-2.6-5.6H18z"/></svg>
+        <span id="modeLabel">Trackpad</span>
+      </button>
+      <button type="button" data-tool="keyboard" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5h18v11H3zm3 3v2h2v-2zm3.5 0v2h2v-2zm3.5 0v2h2v-2zm3.5 0v2h2v-2zM7.5 13.5v2h9v-2z" fill-rule="evenodd"/></svg>
+        <span>Keys</span>
+      </button>
+      <button type="button" data-tool="type">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v3h-2V7h-5v10h2v2H9v-2h2V7H6v1H4z"/></svg>
+        <span>Type</span>
+      </button>
+      <button type="button" data-tool="shortcuts">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3a3 3 0 0 1 3 3v1h4V6a3 3 0 1 1 3 3h-1v6h1a3 3 0 1 1-3 3v-1h-4v1a3 3 0 1 1-3-3h1V9H7a3 3 0 0 1 0-6zm0 2a1 1 0 0 0 0 2h1V6a1 1 0 0 0-1-1zm10 0a1 1 0 0 0-1 1v1h1a1 1 0 0 0 0-2zm-7 4v6h4V9zm-3 8a1 1 0 1 0 1 1v-1zm9 0v1a1 1 0 1 0 1-1z"/></svg>
+        <span>Shortcuts</span>
+      </button>
+      <button type="button" data-tool="clip">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6v2h3v16H6V5h3zm2 2v2h2V5zM8 7v12h8V7h-1v2H9V7z"/></svg>
+        <span>Clipboard</span>
+      </button>
+      <button type="button" data-tool="settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9.2a3 3 0 0 1 5.6 0H20v2h-1.2a3 3 0 0 1-5.6 0H4zm12 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2zM4 15h1.2a3 3 0 0 1 5.6 0H20v2h-9.2a3 3 0 0 1-5.6 0H4zm4 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2z"/></svg>
+        <span>Settings</span>
+      </button>
+    </div>
+    <div id="keys">
+      <button type="button" class="key" id="moreKey" aria-label="Show tools">•••</button>
+      <button type="button" class="key word" data-key="escape">esc</button>
+      <button type="button" class="key word" data-key="tab">tab</button>
+      <button type="button" class="key mod" data-mod="ctrl"><b>⌃</b><small>control</small></button>
+      <button type="button" class="key mod" data-mod="alt"><b>⌥</b><small>option</small></button>
+      <button type="button" class="key mod" data-mod="cmd"><b>⌘</b><small>command</small></button>
+      <button type="button" class="key mod" data-mod="shift"><b>⇧</b><small>shift</small></button>
+      <button type="button" class="key arrow" data-key="left" aria-label="Left arrow">◀</button>
+      <button type="button" class="key arrow" data-key="up" aria-label="Up arrow">▲</button>
+      <button type="button" class="key arrow" data-key="down" aria-label="Down arrow">▼</button>
+      <button type="button" class="key arrow" data-key="right" aria-label="Right arrow">▶</button>
+      <button type="button" class="key word" data-key="backspace">delete</button>
+      <button type="button" class="key word" data-key="return">return</button>
+      <button type="button" class="key word wide" data-key="space">space</button>
+    </div>
+  </div>
+</div>
+
+<!-- Catches the phone keyboard for live typing. Kept on screen so iOS will focus it. -->
+<textarea id="kb" aria-label="Live typing" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" inputmode="text" enterkeyhint="enter"></textarea>
+
+<div id="scrim" hidden></div>
+
+<section class="sheet" id="sheet-type" hidden aria-label="Type">
+  <header><h2>Type on the Mac</h2><button type="button" class="x" data-close aria-label="Close">Done</button></header>
+  <p class="sub">Write here with autocorrect or dictation, then send it to wherever the Mac's cursor is.</p>
+  <textarea id="compose" rows="3" placeholder="Text to type"></textarea>
+  <div class="row">
+    <button type="button" class="btn primary" id="composeSend">Send</button>
+    <button type="button" class="btn" id="composeSendReturn">Send and press return</button>
+    <button type="button" class="btn" id="composePaste">Paste it in</button>
+  </div>
+</section>
+
+<section class="sheet" id="sheet-shortcuts" hidden aria-label="Shortcuts">
+  <header><h2>Shortcuts</h2><button type="button" class="x" data-close aria-label="Close">Done</button></header>
+  <div id="shortcutGrid" class="grid"></div>
+</section>
+
+<section class="sheet" id="sheet-clip" hidden aria-label="Clipboard">
+  <header><h2>Clipboard</h2><button type="button" class="x" data-close aria-label="Close">Done</button></header>
+  <h3>On the Mac now</h3>
+  <textarea id="clipMac" rows="3" readonly placeholder="Nothing copied on the Mac yet"></textarea>
+  <div class="row">
+    <button type="button" class="btn" id="clipRefresh">Check again</button>
+    <button type="button" class="btn primary" id="clipCopy">Copy to this phone</button>
+  </div>
+  <h3>Send to the Mac</h3>
+  <textarea id="clipPhone" rows="3" placeholder="Paste or write text here"></textarea>
+  <div class="row">
+    <button type="button" class="btn" id="clipSet">Put on Mac clipboard</button>
+    <button type="button" class="btn primary" id="clipPaste">Paste into the Mac app</button>
+  </div>
+</section>
+
+<section class="sheet" id="sheet-settings" hidden aria-label="Settings">
+  <header><h2>Settings</h2><button type="button" class="x" data-close aria-label="Close">Done</button></header>
+  <label class="field"><span>Pointer speed</span><input type="range" id="setPointer" min="0.4" max="2.5" step="0.1"></label>
+  <label class="field"><span>Scroll speed</span><input type="range" id="setScroll" min="0.4" max="3" step="0.1"></label>
+  <label class="field check"><span>Reverse scroll direction</span><input type="checkbox" id="setReverse"></label>
+  <div class="field"><span>Picture</span>
+    <div class="seg" id="setQuality">
+      <button type="button" data-q="sharp">Sharp</button>
+      <button type="button" data-q="balanced">Balanced</button>
+      <button type="button" data-q="saver">Data saver</button>
+    </div>
+  </div>
+  <div class="field" id="displayField" hidden><span>Display</span><div class="seg" id="setDisplay"></div></div>
+  <p class="sub" id="stats">Not connected</p>
+  <div class="row"><button type="button" class="btn danger" id="forget">Forget this Mac</button></div>
+</section>
+
+<section id="pair" hidden>
+  <form id="pairForm" autocomplete="off">
+    <img src="icon-180.png" alt="" width="64" height="64">
+    <h1>Pair with your Mac</h1>
+    <p>Enter the pairing code the helper shows on the Mac. You only do this once on this phone.</p>
+    <input id="pairCode" type="text" inputmode="text" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="ABCDE-FGHJK" maxlength="14" aria-label="Pairing code" required>
+    <p id="pairError" role="alert" hidden></p>
+    <button type="submit" class="btn primary">Connect</button>
+  </form>
+</section>
+
+<script src="app.js"></script>
+</body>
+</html>
