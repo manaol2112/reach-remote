@@ -61,8 +61,12 @@ parts keep working:
 4. `.venv/bin/python -m reach serve` then open `http://127.0.0.1:8787` in
    Chrome or Safari on the Mac (`127.0.0.1` counts as a secure page, so video
    mode works there). Pair with the code from `python -m reach code`. Open
-   Settings in the page: the status line should read "Hardware video". Check
-   each item in "Things to verify" below.
+   Settings in the page: the status line should read "Hardware video".
+   **On the Mac itself the page is view-only, on purpose.** Use it to check
+   the picture only. A page that controls the screen it is displayed on sends
+   every click back to itself in an endless loop; this happened to the owner
+   and left him unable to click anything. Do not pass `--local-control on` on
+   a real Mac. Control is tested with `doctor --input` and from the phone.
 5. Make it reachable from the phone (next section).
 6. Only when everything works by hand: `scripts/install-launchagent.sh` to
    start it at login. Read the permissions note at the top of that script
@@ -144,7 +148,8 @@ Video
 - [ ] The engine exits when the helper exits (it watches for stdin closing).
       No stray `reach-video` processes after stopping the helper.
 
-Input
+Input (from the phone, or another computer; never from a page on this Mac)
+- [ ] A page opened on this Mac shows "Viewing only" and sends no input.
 - [ ] The pointer the page draws lines up with where clicks land, on the main
       display and on a second display if there is one (`_point()` in
       `server.py` maps 0..1 to global points using `CGDisplayBounds`).

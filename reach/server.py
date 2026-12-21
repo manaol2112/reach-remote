@@ -4,6 +4,8 @@ Protocol (one WebSocket at /ws):
 
   client -> server (JSON text)
     {"t":"hello","code":"ABCDE-FGHJK"}            must be the first message
+                                                  ("local":true when the page was opened on
+                                                  the Mac itself: that viewer cannot control it)
     {"t":"view","display":id,"max_dim":n,"quality":0..1,"fps":n}
     {"t":"ack","seq":n}                           frame was decoded
     {"t":"move","x":0..1,"y":0..1}                pointer, normalized to the display
@@ -127,6 +129,7 @@ class Session:
         # video mode
         self.mode = "jpeg"
         self.can_video = False
+        self.view_only = False
         self.vq: asyncio.Queue = asyncio.Queue()
         self.vtasks = []
         self.vseq = 0
@@ -177,7 +180,10 @@ class Session:
 
 class Server:
     def __init__(self, capture: CaptureBackend, inp: InputBackend, code: str,
-                 debug: bool = False, video=None) -> None:
+                 debug: bool = False, video=None, local_control: bool = True) -> None:
+        # A page opened on the Mac it controls must never inject input: each
+        # injected click would land back on the page and be injected again.
+        self.local_control = local_control
         self.capture = capture
         self.inp = inp
         self.video = video            # a reach.video.VideoEngine, or None
@@ -317,6 +323,7 @@ class Server:
             return ws
         sess = Session(ws, displays[0])
         offered = hello.get("video")
+        sess.view_only = bool(hello.get("local")) and not self.local_control
         sess.can_video = (self.video is not None and isinstance(offered, list)
                           and self.video.family in offered)
         self.sessions.add(sess)
@@ -329,6 +336,7 @@ class Server:
             "display": sess.display.id,
             "displays": [d.public() for d in displays],
             "video": self.video.family if sess.can_video else None,
+            "view_only": sess.view_only,
         })
 
         sess.jpeg_task = asyncio.ensure_future(self._stream(sess))
@@ -430,6 +438,8 @@ class Server:
             await sess.ws.send_json({"t": "clip", "s": s[:200000]})
             return
 
+        if sess.view_only:
+            return
         # Everything below is input: wake the stream so the result shows up fast.
         sess.last_input = time.monotonic()
         sess.wake.set()

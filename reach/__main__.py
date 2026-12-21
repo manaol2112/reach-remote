@@ -57,7 +57,9 @@ def cmd_serve(args) -> int:
     if not args.no_video:
         from . import video
         engine = video.create(capture.name, capture)
-    server = Server(capture, inp, code, debug=(capture.name == "mock"), video=engine)
+    local_control = (capture.name == "mock") if args.local_control == "auto" else args.local_control == "on"
+    server = Server(capture, inp, code, debug=(capture.name == "mock"), video=engine,
+                    local_control=local_control)
 
     print("Reach %s  backend=%s%s  video=%s" % (
         __version__, capture.name,
@@ -276,6 +278,9 @@ def main(argv=None) -> int:
     s.add_argument("--backend", choices=("auto", "mac", "mock"), default="auto")
     s.add_argument("--capture", choices=("auto", "display", "windowlist", "sck", "cli"),
                    default="auto", help="macOS capture method for still images")
+    s.add_argument("--local-control", choices=("auto", "on", "off"), default="auto",
+                   help="let a page opened on this same machine send input. Off on a real Mac "
+                        "(it causes a click feedback loop); on for the simulated backend")
     s.add_argument("--no-video", action="store_true",
                    help="never use the hardware video engine; still images only")
     s.set_defaults(fn=cmd_serve)

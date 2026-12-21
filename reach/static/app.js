@@ -38,7 +38,7 @@
     displays: [], display: null, info: {},
     frame: null, frameW: 0, frameH: 0, frames: 0, fps: 0, rtt: null,
     view: { zoom: 1, x: 0.5, y: 0.5 }, viewKey: null, viewTimer: 0,
-    ptr: { x: 0.5, y: 0.5 }, ptrLocalT: 0, ptrOn: true,
+    ptr: { x: 0.5, y: 0.5 }, ptrLocalT: 0, ptrOn: true, viewOnly: false,
     moveDirty: false, scrollAcc: { x: 0, y: 0 }, dragging: false,
     mods: { ctrl: 'off', alt: 'off', cmd: 'off', shift: 'off' },
     kbOpen: false, composing: false, sheet: null, tickQueued: false, drawDirty: true,
@@ -54,7 +54,13 @@
 
   // ------------------------------------------------------------- connection
 
+  // Opened on the Mac itself, this page would control the screen it is shown
+  // on: every click it sent would land back on the page and be sent again.
+  const ON_THE_MAC = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(location.hostname);
+  const INPUT_TYPES = ['move', 'down', 'up', 'click', 'scroll', 'key', 'mod', 'text', 'paste', 'clip_set'];
+
   function send(obj) {
+    if (S.viewOnly && INPUT_TYPES.includes(obj.t)) return false;
     if (S.ws && S.ws.readyState === 1) { S.ws.send(JSON.stringify(obj)); return true; }
     return false;
   }
@@ -78,7 +84,8 @@
     ws.binaryType = 'arraybuffer';
     S.ws = ws;
     ws.onopen = () => ws.send(JSON.stringify({
-      t: 'hello', code: S.code, video: S.set.video === 'off' ? [] : S.videoFamilies,
+      t: 'hello', code: S.code, local: ON_THE_MAC,
+      video: S.set.video === 'off' ? [] : S.videoFamilies,
     }));
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
@@ -126,6 +133,8 @@
         S.display = S.displays.find((d) => d.id === store.get('display', m.display)) ||
           S.displays.find((d) => d.id === m.display) || S.displays[0] || null;
         S.viewKey = null;
+        S.viewOnly = !!m.view_only;
+        $('#viewOnly').hidden = !S.viewOnly;
         S.videoOffered = m.video || null;
         S.picture = S.videoOffered ? 'video' : 'jpeg';
         V.errors = 0;
@@ -527,6 +536,7 @@
   function onDown(e, surface) {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
+    if (S.viewOnly) return;
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* not capturable */ }
     G.mom = null;
     $('#padHint').classList.add('gone');
@@ -708,6 +718,7 @@
   }
   stage.addEventListener('wheel', (e) => {
     e.preventDefault();
+    if (S.viewOnly) return;
     scrollBy(-e.deltaX, -e.deltaY);
   }, { passive: false });
   for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {

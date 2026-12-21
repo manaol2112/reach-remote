@@ -104,6 +104,8 @@ Whoever pairs gets full control of the Mac, so:
 - Pairing needs a 10-character code. Five wrong codes lock pairing for a minute.
 - Nothing works before pairing: no frames, no input, no clipboard.
 - When a phone disconnects, every held key and mouse button is released.
+- A page opened on the Mac itself can only view. If it could control the
+  screen it is shown on, each click would be sent back to it in a loop.
 - Put it on a private network such as a tailnet. Do not expose it to the
   internet.
 

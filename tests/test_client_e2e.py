@@ -579,3 +579,59 @@ def test_a_broken_stream_recovers_then_gives_up_gracefully(browser):
     assert get("/debug/events")["sessions"][0]["mode"] == "jpeg"
     get("/debug/corrupt-video?n=0")
     ph.close()
+
+
+def test_opened_on_the_mac_itself_it_can_only_view(browser):
+    """Regression: on a real Mac a locally opened page clicked itself forever."""
+    cfg = tempfile.mkdtemp(prefix="reach-e2e-local-")
+    with open(os.path.join(cfg, "pairing-code"), "w") as f:
+        f.write(CODE + "\n")
+    port = PORT + 1
+    proc = subprocess.Popen([sys.executable, "-m", "reach", "serve", "--backend", "mock",
+                             "--port", str(port), "--local-control", "off"], cwd=ROOT,
+                            env=dict(os.environ, REACH_CONFIG_DIR=cfg),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    base = "http://127.0.0.1:%d" % port
+    try:
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(base + "/healthz", timeout=0.5)
+                break
+            except Exception:
+                time.sleep(0.1)
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800})   # a desktop browser with a mouse
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(base + "/")
+        page.fill("#pairCode", CODE)
+        page.click("#pairForm button[type=submit]")
+        page.wait_for_function("window.__reach.S.connected && window.__reach.S.frame", timeout=8000)
+        assert page.evaluate("__reach.S.viewOnly") is True
+        assert page.locator("#viewOnly").is_visible()
+        assert "Viewing only" in page.inner_text("#viewOnly")
+
+        # The picture still arrives; clicks, drags, the wheel and keys send nothing.
+        box = page.locator("#stage").bounding_box()
+        cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        for _ in range(3):
+            page.mouse.click(cx, cy)
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        page.mouse.move(cx + 80, cy + 40, steps=5)
+        page.mouse.up()
+        page.mouse.wheel(0, 300)
+        page.locator('.key[data-key="return"]').click()
+        page.click('[data-tool="shortcuts"]')
+        page.click("#shortcutGrid button:has-text('Quit app')")
+        time.sleep(0.5)
+        with urllib.request.urlopen(base + "/debug/events") as r:
+            ev = json.loads(r.read())["events"]
+        assert ev == [], ev
+        if SHOTS:
+            page.keyboard.press("Escape")
+            page.screenshot(path=os.path.join(SHOTS, "view-only.png"))
+        assert not errors, errors
+        ctx.close()
+    finally:
+        proc.terminate()

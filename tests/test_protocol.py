@@ -411,3 +411,47 @@ def test_bitrate_drops_when_the_phone_falls_behind():
             await ws.close()
         await runner.cleanup()
     run(go())
+
+
+def test_a_page_opened_on_the_mac_itself_is_view_only():
+    """Regression: local control caused an endless click loop on a real Mac."""
+    async def go():
+        capture, inp = create("mock")
+        server = Server(capture, inp, CODE, debug=True, local_control=False)
+        runner = web.AppRunner(server.app())
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        async with ClientSession() as http:
+            # Opened on the Mac: sees the screen, cannot touch it.
+            ws = await http.ws_connect("http://127.0.0.1:%d/ws" % port)
+            await ws.send_json({"t": "hello", "code": CODE, "local": True})
+            w = await _next_json(ws, "welcome")
+            assert w["view_only"] is True
+            assert (await _next_frame(ws))[0] == 1
+            for m in ({"t": "click", "b": "left", "x": 0.5, "y": 0.5, "n": 1},
+                      {"t": "move", "x": 0.1, "y": 0.1}, {"t": "scroll", "dx": 0, "dy": -50},
+                      {"t": "key", "k": "q", "mods": ["cmd"]}, {"t": "mod", "k": "cmd", "down": True},
+                      {"t": "text", "s": "x"}, {"t": "paste", "s": "x"}, {"t": "clip_set", "s": "x"}):
+                await ws.send_json(m)
+            await ws.send_json({"t": "ping", "ts": 1})
+            await _next_json(ws, "pong")
+            await asyncio.sleep(0.2)
+            assert [e for e in inp.state.events if e["t"] != "release_all"] == []
+            assert inp.state.clipboard == "mock clipboard" and not inp.state.mods
+            await ws.close()
+
+            # Opened on the phone (not local): full control.
+            ws = await http.ws_connect("http://127.0.0.1:%d/ws" % port)
+            await ws.send_json({"t": "hello", "code": CODE})
+            w = await _next_json(ws, "welcome")
+            assert w["view_only"] is False
+            await ws.send_json({"t": "click", "b": "left", "x": 0.5, "y": 0.5, "n": 1})
+            await ws.send_json({"t": "ping", "ts": 2})
+            await _next_json(ws, "pong")
+            await asyncio.sleep(0.2)
+            assert [e["t"] for e in inp.state.events if e["t"] == "button"] == ["button", "button"]
+            await ws.close()
+        await runner.cleanup()
+    run(go())
